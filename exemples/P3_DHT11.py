@@ -1,0 +1,1 @@
+from machine import Pinfrom dht import DHT11from time import sleepsensor_dht = DHT11(Pin(5))temp = hum = 0while True:    sensor_dht.measure()        temp = sensor_dht.temperature()    hum = sensor_dht.humidity()        print("Temperatura:", temp, "ºC |", "Humedad:", hum, "%")        sleep(2)

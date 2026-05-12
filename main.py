@@ -2,8 +2,9 @@
 # Referencia camara: https://www.instructables.com/How-to-Use-ESP32-CAM-With-MicroPython/
 # Driver camara: https://github.com/lemariva/micropython-camera-driver
 import gc
-from machine import Pin, ADC, PWM
+from machine import Pin, ADC, PWM, I2C
 from dht import DHT11
+from time import sleep, ticks_ms
 try:
     import ujson as json  # type: ignore
 except ImportError:
@@ -20,10 +21,16 @@ import socket
 # queda deshabilitado si la camara convive con la red.
 DHT11_PIN = 13
 LIGHT_SENSOR_PIN = 33
-SOIL_MOISTURE_PIN = None
+SOIL_MOISTURE_PIN = 35  # ADC1 - independent from WiFi
 PROXIMITY_SENSOR_PIN = 14
-SPEAKER_PIN = None
+SPEAKER_PIN = 12  # Buzzer/zumbador
 PROXIMITY_LED_PIN = 4
+RGB_LED_RED_PIN = 27
+RGB_LED_GREEN_PIN = 26
+RGB_LED_BLUE_PIN = 25
+I2C_SDA_PIN = 21
+I2C_SCL_PIN = 22
+I2C_LCD_ADDRESS = 0x27  # Common I2C address for 16x2 LCD
 
 
 def setup_adc(pin_number):
@@ -46,12 +53,135 @@ def setup_output_pin(pin_number):
     return output_pin
 
 
+def setup_rgb_led(red_pin, green_pin, blue_pin):
+    """Initialize RGB LED with PWM control"""
+    if red_pin is None or green_pin is None or blue_pin is None:
+        return None
+    
+    led_red = Pin(red_pin, Pin.OUT)
+    led_green = Pin(green_pin, Pin.OUT)
+    led_blue = Pin(blue_pin, Pin.OUT)
+    
+    pwm_red = PWM(led_red)
+    pwm_red.freq(500)
+    
+    pwm_green = PWM(led_green)
+    pwm_green.freq(500)
+    
+    pwm_blue = PWM(led_blue)
+    pwm_blue.freq(500)
+    
+    return {
+        "pwm_r": pwm_red,
+        "pwm_g": pwm_green,
+        "pwm_b": pwm_blue,
+    }
+
+
+def set_rgb_color(rgb_pwm, r, g, b):
+    """Set RGB LED color (0-255 for each channel)"""
+    if rgb_pwm is None:
+        return
+    
+    # PWM duty cycle is 0-1023, so multiply by 4 to convert from 0-255
+    rgb_pwm["pwm_r"].duty(r * 4)
+    rgb_pwm["pwm_g"].duty(g * 4)
+    rgb_pwm["pwm_b"].duty(b * 4)
+
+
+class LCD16x2I2C:
+    """Simple LCD 16x2 I2C driver for ESP32"""
+    
+    def __init__(self, i2c, address=0x27):
+        self.i2c = i2c
+        self.addr = address
+        self.enabled = False
+        try:
+            self.init_display()
+            self.enabled = True
+        except Exception as e:
+            print("LCD I2C init failed:", e)
+    
+    def init_display(self):
+        """Initialize LCD display"""
+        # Send init sequence for 4-bit mode
+        self.write_cmd(0x33)
+        self.write_cmd(0x32)
+        self.write_cmd(0x28)  # 4-bit, 2 lines, 5x8 font
+        self.write_cmd(0x0C)  # Display on, cursor off
+        self.write_cmd(0x06)  # Increment cursor
+        self.write_cmd(0x01)  # Clear display
+        sleep(0.1)
+    
+    def write_cmd(self, cmd):
+        """Write command byte to LCD"""
+        self.write_byte(cmd & 0xF0)
+        self.write_byte((cmd << 4) & 0xF0)
+    
+    def write_byte(self, data):
+        """Write byte with pulse to LCD"""
+        # Enable pin is bit 2
+        self.i2c.writeto(self.addr, bytes([data | 0x04]))
+        sleep(0.0005)
+        self.i2c.writeto(self.addr, bytes([data & 0xFB]))
+    
+    def write_char(self, char):
+        """Write character to LCD"""
+        cmd = ord(char)
+        self.write_cmd(cmd & 0xF0)
+        self.write_cmd((cmd << 4) & 0xF0)
+    
+    def clear(self):
+        """Clear LCD display"""
+        if not self.enabled:
+            return
+        try:
+            self.write_cmd(0x01)
+            sleep(0.001)
+        except Exception:
+            pass
+    
+    def set_cursor(self, row, col):
+        """Set cursor position (row 0-1, col 0-15)"""
+        if not self.enabled:
+            return
+        try:
+            if row == 0:
+                addr = 0x80 + col
+            else:
+                addr = 0xC0 + col
+            self.write_cmd(addr)
+        except Exception:
+            pass
+    
+    def print(self, text, row=0, col=0):
+        """Print text to LCD at specified position"""
+        if not self.enabled:
+            return
+        try:
+            self.set_cursor(row, col)
+            for char in text[:16]:  # Max 16 chars per line
+                self.write_char(char)
+        except Exception:
+            pass
+
+
 temperature_humidity_sensor = DHT11(Pin(DHT11_PIN))
 light_sensor = setup_adc(LIGHT_SENSOR_PIN)
 soil_moisture_simulator = setup_adc(SOIL_MOISTURE_PIN)
 proximity_sensor = Pin(PROXIMITY_SENSOR_PIN, Pin.IN)
 speaker = setup_output_pin(SPEAKER_PIN)
 proximity_led = setup_output_pin(PROXIMITY_LED_PIN)
+rgb_led = setup_rgb_led(RGB_LED_RED_PIN, RGB_LED_GREEN_PIN, RGB_LED_BLUE_PIN)
+
+# Initialize I2C for LCD display
+i2c = None
+lcd = None
+try:
+    i2c = I2C(1, scl=Pin(I2C_SCL_PIN), sda=Pin(I2C_SDA_PIN), freq=100000)
+    lcd = LCD16x2I2C(i2c, I2C_LCD_ADDRESS)
+except Exception as e:
+    print("I2C LCD initialization failed:", e)
 
 WIFI_SSID = "Hivernacle-ESP32" # Cambia el nombre de la red WiFi a tu preferencia
 WIFI_PASSWORD = "12345678" # Cambia la contraseña de la red WiFi a tu preferencia (mínimo 8 caracteres)
@@ -68,6 +198,34 @@ camera_state = {
 light_control_state = {
     "mode": "auto",
     "enabled": False,
+}
+
+# Environmental thresholds for RGB LED signaling
+ENVIRONMENT_THRESHOLDS = {
+    "normal_temp_min": 20,
+    "normal_temp_max": 24,
+    "warn_temp_min": 24,
+    "warn_temp_max": 27,
+    "max_temp": 28,
+    "normal_hum_min": 45,
+    "normal_hum_max": 65,
+    "warn_hum_min": 40,
+    "warn_hum_max": 70,
+    "max_hum": 80,
+}
+
+# RGB LED color definitions (R, G, B) - values 0-255
+RGB_COLORS = {
+    "green": (0, 255, 0),      # Normal conditions
+    "yellow": (255, 255, 0),   # Warning conditions
+    "red": (255, 0, 0),        # Critical conditions
+    "off": (0, 0, 0),          # LED off
+}
+
+# Alert state tracking to prevent constant buzzing
+alert_state = {
+    "last_critical_alert": 0,  # Timestamp of last critical alert
+    "critical_alert_cooldown": 10000,  # ms between alerts (10 seconds)
 }
 
 # Función para leer el sensor de temperatura y humedad DHT11 y devolver los valores de temperatura y humedad
@@ -136,6 +294,72 @@ def update_light_output(detected=None):
 
     light_control_state["enabled"] = enabled
     return detected, enabled
+
+
+def in_range(value, min_val, max_val):
+    """Check if value is within range (min < value < max)"""
+    return min_val < value < max_val
+
+
+def buzz_alert(pattern="short"):
+    """Activate buzzer with specified pattern"""
+    if speaker is None:
+        return
+    
+    if pattern == "short":
+        speaker.on()
+        sleep(0.1)
+        speaker.off()
+    elif pattern == "long":
+        speaker.on()
+        sleep(0.5)
+        speaker.off()
+    elif pattern == "double":
+        speaker.on()
+        sleep(0.1)
+        speaker.off()
+        sleep(0.1)
+        speaker.on()
+        sleep(0.1)
+        speaker.off()
+
+
+def update_rgb_signaling(temp, humidity):
+    """Update RGB LED based on temperature and humidity thresholds"""
+    if rgb_led is None:
+        return
+    
+    # No valid readings
+    if temp is None or humidity is None:
+        set_rgb_color(rgb_led, 0, 0, 0)
+        return
+    
+    thresholds = ENVIRONMENT_THRESHOLDS
+    current_time = ticks_ms()
+    
+    # Critical conditions: red
+    if temp > thresholds["max_temp"] or humidity > thresholds["max_hum"]:
+        set_rgb_color(rgb_led, *RGB_COLORS["red"])
+        # Activate buzzer with cooldown to avoid constant noise
+        if current_time - alert_state["last_critical_alert"] > alert_state["critical_alert_cooldown"]:
+            buzz_alert("short")
+            alert_state["last_critical_alert"] = current_time
+        return
+    
+    # Warning conditions: yellow
+    if (in_range(temp, thresholds["warn_temp_min"], thresholds["warn_temp_max"]) or
+        in_range(humidity, thresholds["warn_hum_min"], thresholds["warn_hum_max"])):
+        set_rgb_color(rgb_led, *RGB_COLORS["yellow"])
+        return
+    
+    # Normal conditions: green
+    if (in_range(temp, thresholds["normal_temp_min"], thresholds["normal_temp_max"]) and
+        in_range(humidity, thresholds["normal_hum_min"], thresholds["normal_hum_max"])):
+        set_rgb_color(rgb_led, *RGB_COLORS["green"])
+        return
+    
+    # Default: off
+    set_rgb_color(rgb_led, *RGB_COLORS["off"])
 
 
 def camera_supported():
@@ -209,7 +433,39 @@ def camera_status_message():
         return "Preparada"
     return "Disponible"
 
-# Función para limitar un valor a un rango específico
+
+def update_lcd_display(sensor_values):
+    """Update LCD 16x2 display with sensor readings"""
+    if lcd is None or not lcd.enabled:
+        return
+    
+    try:
+        temp = sensor_values.get("temperature")
+        hum = sensor_values.get("humidity")
+        light = sensor_values.get("light")
+        soil = sensor_values.get("soil_moisture")
+        
+        # Line 1: Temperature and Humidity
+        if temp is not None and hum is not None:
+            line1 = "T:{:.1f}C H:{:.0f}%".format(temp, hum)
+        else:
+            line1 = "T:-- H:--"
+        
+        # Line 2: Light and Soil moisture
+        if light is not None and soil is not None:
+            line2 = "L:{:.0f}% S:{:.0f}%".format(light, soil)
+        elif light is not None:
+            line2 = "L:{:.0f}%".format(light)
+        else:
+            line2 = "Sensors --"
+        
+        lcd.clear()
+        lcd.print(line1.ljust(16), row=0, col=0)
+        lcd.print(line2.ljust(16), row=1, col=0)
+    except Exception as e:
+        print("LCD update error:", e)
+
+
 def clamp(value, low, high):
     if value < low:
         return low
@@ -233,8 +489,11 @@ def read_sensor_values():
 
     # Se construye una unica instantanea para HTML y /api.
     proximity_detected, light_enabled = update_light_output()
+    
+    # Update RGB LED based on environmental conditions
+    update_rgb_signaling(temp, hum)
 
-    return {
+    sensor_values = {
         "temperature": temp,
         "humidity": hum,
         "light": round_or_none(read_light()),
@@ -247,6 +506,11 @@ def read_sensor_values():
         "camera_status": camera_status_message(),
         "camera_url": CAMERA_IMAGE_PATH if camera_supported() else "",
     }
+    
+    # Update LCD display with current sensor values
+    update_lcd_display(sensor_values)
+    
+    return sensor_values
 
 # Función para formatear los valores de los sensores para su visualización
 def round_or_none(value, digits=1):
@@ -401,6 +665,9 @@ def send_html(client, sensor_values):
             <section class="control-section">
                 <h2>Control de la llum</h2>
                 <div class="controls">{light_controls}</div>
+            </section>
+            <section class="control-section">
+                <p><a href="/config" style="display: inline-block; padding: 10px 14px; background: #dfe9d8; color: #1f2a1f; text-decoration: none; border-radius: 999px; font-weight: bold;">⚙ Configuració</a></p>
             </section>
             {camera_section}
         </main>
@@ -585,7 +852,161 @@ def print_sensor_values(sensor_values):
     print("Proximitat:", sensor_values["proximity"])
     print("Llum auxiliar:", format_switch_state(sensor_values["proximity_led_on"]), "| Mode:", sensor_values["light_mode_label"])
 
-# Función principal del programa que configura el punto de acceso, el servidor web y maneja las conexiones entrantes
+
+def send_config_html(client):
+    """Send HTML configuration page for thresholds"""
+    thresholds = ENVIRONMENT_THRESHOLDS
+    
+    html = """<!doctype html>
+<html lang="ca">
+    <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>Configuració - Hivernacle</title>
+        <style>
+            body {{
+                font-family: Arial, sans-serif;
+                margin: 24px;
+                background: #f4f7f1;
+                color: #1f2a1f;
+            }}
+            
+            main {{
+                max-width: 480px;
+                margin: 0 auto;
+                padding: 20px;
+                background: #ffffff;
+                border-radius: 12px;
+                box-shadow: 0 8px 24px rgba(0, 0, 0, 0.08);
+            }}
+            
+            h1 {{
+                margin-top: 0;
+            }}
+            
+            .form-group {{
+                margin-bottom: 16px;
+            }}
+            
+            label {{
+                display: block;
+                margin-bottom: 4px;
+                font-weight: bold;
+            }}
+            
+            input {{
+                width: 100%;
+                padding: 8px;
+                border: 1px solid #ddd;
+                border-radius: 4px;
+                box-sizing: border-box;
+            }}
+            
+            button {{
+                background: #3c7a3f;
+                color: white;
+                padding: 10px 20px;
+                border: none;
+                border-radius: 4px;
+                cursor: pointer;
+                font-weight: bold;
+                width: 100%;
+            }}
+            
+            button:hover {{
+                background: #2a5a2d;
+            }}
+            
+            .back-link {{
+                display: inline-block;
+                margin-top: 16px;
+                color: #3c7a3f;
+                text-decoration: none;
+            }}
+        </style>
+    </head>
+    <body>
+        <main>
+            <h1>Configuració de l'hivernacle</h1>
+            <form method="POST" action="/config/save">
+                <h2>Temperatura (°C)</h2>
+                <div class="form-group">
+                    <label>T Normal mín:</label>
+                    <input type="number" step="0.1" name="normal_temp_min" value="{normal_temp_min}">
+                </div>
+                <div class="form-group">
+                    <label>T Normal màx:</label>
+                    <input type="number" step="0.1" name="normal_temp_max" value="{normal_temp_max}">
+                </div>
+                <div class="form-group">
+                    <label>T Màxima crítica:</label>
+                    <input type="number" step="0.1" name="max_temp" value="{max_temp}">
+                </div>
+                
+                <h2>Humitat (%)</h2>
+                <div class="form-group">
+                    <label>H Normal mín:</label>
+                    <input type="number" step="1" name="normal_hum_min" value="{normal_hum_min}">
+                </div>
+                <div class="form-group">
+                    <label>H Normal màx:</label>
+                    <input type="number" step="1" name="normal_hum_max" value="{normal_hum_max}">
+                </div>
+                <div class="form-group">
+                    <label>H Màxima crítica:</label>
+                    <input type="number" step="1" name="max_hum" value="{max_hum}">
+                </div>
+                
+                <button type="submit">Guardar configuració</button>
+            </form>
+            <a href="/" class="back-link">← Tornar</a>
+        </main>
+    </body>
+</html>""".format(
+        normal_temp_min=thresholds["normal_temp_min"],
+        normal_temp_max=thresholds["normal_temp_max"],
+        max_temp=thresholds["max_temp"],
+        normal_hum_min=thresholds["normal_hum_min"],
+        normal_hum_max=thresholds["normal_hum_max"],
+        max_hum=thresholds["max_hum"],
+    )
+    
+    client.send(b"HTTP/1.1 200 OK\r\n")
+    client.send(b"Content-Type: text/html; charset=utf-8\r\n")
+    client.send(b"Connection: close\r\n\r\n")
+    client.sendall(html.encode("utf-8"))
+
+
+def process_config_post(request_text):
+    """Parse POST request and update configuration"""
+    try:
+        # Extract POST body
+        body_start = request_text.find("\r\n\r\n")
+        if body_start == -1:
+            return False
+        
+        body = request_text[body_start + 4:]
+        
+        # Parse URL-encoded form data
+        pairs = body.split("&")
+        for pair in pairs:
+            if "=" not in pair:
+                continue
+            key, value = pair.split("=", 1)
+            try:
+                fvalue = float(value)
+                if key in ENVIRONMENT_THRESHOLDS:
+                    ENVIRONMENT_THRESHOLDS[key] = fvalue
+            except ValueError:
+                pass
+        
+        print("Configuració actualitzada:", ENVIRONMENT_THRESHOLDS)
+        return True
+    except Exception as e:
+        print("Error processant POST:", e)
+        return False
+
+
 def main():
     setup_access_point()
     server = setup_server()
@@ -613,6 +1034,19 @@ def main():
 
                 if request_path == CAMERA_IMAGE_PATH:
                     send_camera_jpg(client)
+                    continue
+                
+                # Configuration page routes
+                if request_path == "/config":
+                    send_config_html(client)
+                    continue
+                
+                if request_path == "/config/save" and "POST" in request_text:
+                    process_config_post(request_text)
+                    # Redirect back to home
+                    client.send(b"HTTP/1.1 303 See Other\r\n")
+                    client.send(b"Location: /\r\n")
+                    client.send(b"Connection: close\r\n\r\n")
                     continue
 
                 sensor_values = read_sensor_values()

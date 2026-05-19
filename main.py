@@ -23,13 +23,13 @@ DHT11_PIN = 13
 LIGHT_SENSOR_PIN = 33
 SOIL_MOISTURE_PIN = 35  # ADC1 - independent from WiFi
 PROXIMITY_SENSOR_PIN = 14
-SPEAKER_PIN = 12  # Buzzer/zumbador
-PROXIMITY_LED_PIN = 4
-RGB_LED_RED_PIN = 27
-RGB_LED_GREEN_PIN = 26
-RGB_LED_BLUE_PIN = 25
-I2C_SDA_PIN = 21
-I2C_SCL_PIN = 22
+SPEAKER_PIN = 17  # Buzzer/zumbador
+PROXIMITY_LED_PIN = 3
+RGB_LED_RED_PIN = 4
+RGB_LED_GREEN_PIN = 5
+RGB_LED_BLUE_PIN = 6
+I2C_SDA_PIN = 8
+I2C_SCL_PIN = 12
 I2C_LCD_ADDRESS = 0x27  # Common I2C address for 16x2 LCD
 
 
@@ -37,12 +37,14 @@ def setup_adc(pin_number):
     if pin_number is None:
         return None
 
-    adc = ADC(Pin(pin_number))
-    # Amplia el rango util del ADC para sensores alimentados a 3.3 V.
-    if hasattr(adc, "atten") and hasattr(ADC, "ATTN_11DB"):
-        adc.atten(ADC.ATTN_11DB)
-    return adc
-
+    try:
+        adc = ADC(Pin(pin_number))
+        # Amplia el rango util del ADC para sensores alimentados a 3.3 V.
+        if hasattr(adc, "atten") and hasattr(ADC, "ATTN_11DB"):
+            adc.atten(ADC.ATTN_11DB)
+        return adc
+    except:
+        return None
 
 def setup_output_pin(pin_number):
     if pin_number is None:
@@ -92,8 +94,8 @@ def set_rgb_color(rgb_pwm, r, g, b):
 class LCD16x2I2C:
     """Simple LCD 16x2 I2C driver for ESP32"""
     
-    def __init__(self, i2c, address=0x27):
-        self.i2c = i2c
+    def __init__(self, i2c1, address=0x27):
+        self.i2c = i2c1
         self.addr = address
         self.enabled = False
         try:
@@ -183,7 +185,7 @@ try:
 except Exception as e:
     print("I2C LCD initialization failed:", e)
 
-WIFI_SSID = "Hivernacle-ESP32" # Cambia el nombre de la red WiFi a tu preferencia
+WIFI_SSID = "Hivernacle" # Cambia el nombre de la red WiFi a tu preferencia
 WIFI_PASSWORD = "12345678" # Cambia la contraseña de la red WiFi a tu preferencia (mínimo 8 caracteres)
 SERVER_ACCEPT_TIMEOUT_SECONDS = 0.2
 CLIENT_READ_TIMEOUT_SECONDS = 1
@@ -234,6 +236,9 @@ def read_temperature_and_humidity():
 
     temp = temperature_humidity_sensor.temperature()
     hum = temperature_humidity_sensor.humidity()
+
+    print("TEMPERATURA", temp, hum)
+
     return clamp(temp, 0, 50), clamp(hum, 0, 100)
 
 # Función para leer el sensor de luz y devolver un valor normalizado

@@ -2,7 +2,7 @@
 # Referencia camara: https://www.instructables.com/How-to-Use-ESP32-CAM-With-MicroPython/
 # Driver camara: https://github.com/lemariva/micropython-camera-driver
 import gc
-from machine import Pin, ADC, PWM, I2C
+from machine import Pin, ADC, PWM, I2C, SoftI2C
 from dht import DHT11
 from time import sleep, ticks_ms
 try:
@@ -16,21 +16,40 @@ except ImportError:
 import network
 import socket
 
-# Mapa de pines pensado para ESP32-CAM AI Thinker con camara y WiFi activos.
-# Con este perfil solo GPIO33 queda libre como ADC1 util, por eso el segundo analogico
-# queda deshabilitado si la camara convive con la red.
-DHT11_PIN = 13
-LIGHT_SENSOR_PIN = 33
-SOIL_MOISTURE_PIN = 35  # ADC1 - independent from WiFi
-PROXIMITY_SENSOR_PIN = 14
-SPEAKER_PIN = 17  # Buzzer/zumbador
-PROXIMITY_LED_PIN = 3
-RGB_LED_RED_PIN = 4
-RGB_LED_GREEN_PIN = 5
-RGB_LED_BLUE_PIN = 6
-I2C_SDA_PIN = 8
-I2C_SCL_PIN = 12
+# Mapa de pines para Freenove ESP32-S3-WROOM CAM. La camara OV2640 reserva
+# GPIO 4,5,6,7,8,9,10,11,12,13,15,16,17,18, asi que el resto de perifericos
+# se mueven a GPIO libres (1-3, 14, 19-21, 38-42, 47-48).
+DHT11_PIN = 14
+LIGHT_SENSOR_PIN = 1        # ADC1_CH0
+SOIL_MOISTURE_PIN = 2       # ADC1_CH1
+PROXIMITY_SENSOR_PIN = 19
+SPEAKER_PIN = 42            # Buzzer/zumbador
+PROXIMITY_LED_PIN = 41
+RGB_LED_RED_PIN = 38
+RGB_LED_GREEN_PIN = 39
+RGB_LED_BLUE_PIN = 40
+I2C_SDA_PIN = 47
+I2C_SCL_PIN = 21
 I2C_LCD_ADDRESS = 0x27  # Common I2C address for 16x2 LCD
+
+# Pines de la camara OV2640 en la Freenove ESP32-S3-WROOM CAM (datasheet oficial).
+CAMERA_PIN_PWDN = -1
+CAMERA_PIN_RESET = -1
+CAMERA_PIN_XCLK = 15
+CAMERA_PIN_SIOD = 4   # SDA del bus SCCB
+CAMERA_PIN_SIOC = 5   # SCL del bus SCCB
+CAMERA_PIN_VSYNC = 6
+CAMERA_PIN_HREF = 7
+CAMERA_PIN_PCLK = 13
+CAMERA_PIN_D0 = 11
+CAMERA_PIN_D1 = 9
+CAMERA_PIN_D2 = 8
+CAMERA_PIN_D3 = 10
+CAMERA_PIN_D4 = 12
+CAMERA_PIN_D5 = 18
+CAMERA_PIN_D6 = 17
+CAMERA_PIN_D7 = 16
+CAMERA_XCLK_FREQ = 20000000
 
 
 def setup_adc(pin_number):
@@ -92,77 +111,108 @@ def set_rgb_color(rgb_pwm, r, g, b):
 
 
 class LCD16x2I2C:
-    """Simple LCD 16x2 I2C driver for ESP32"""
-    
+    """LCD 16x2 con expansor PCF8574 (backpack I2C tipico).
+
+    Mapeo PCF8574 -> HD44780:
+        P0=RS, P1=RW, P2=E, P3=Backlight, P4..P7=D4..D7
+    """
+
+    RS = 0x01
+    EN = 0x04
+    BACKLIGHT = 0x08
+
     def __init__(self, i2c1, address=0x27):
         self.i2c = i2c1
         self.addr = address
+        self.backlight = self.BACKLIGHT
         self.enabled = False
         try:
             self.init_display()
             self.enabled = True
         except Exception as e:
             print("LCD I2C init failed:", e)
-    
-    def init_display(self):
-        """Initialize LCD display"""
-        # Send init sequence for 4-bit mode
-        self.write_cmd(0x33)
-        self.write_cmd(0x32)
-        self.write_cmd(0x28)  # 4-bit, 2 lines, 5x8 font
-        self.write_cmd(0x0C)  # Display on, cursor off
-        self.write_cmd(0x06)  # Increment cursor
-        self.write_cmd(0x01)  # Clear display
-        sleep(0.1)
-    
+
+    def _write(self, value):
+        self.i2c.writeto(self.addr, bytes([value & 0xFF]))
+
+    def _pulse_enable(self, value):
+        # Pulso E: 0 -> 1 -> 0 con el resto de bits estables.
+        self._write(value & ~self.EN)
+        sleep(0.0001)
+        self._write(value | self.EN)
+        sleep(0.0001)
+        self._write(value & ~self.EN)
+        sleep(0.0001)
+
+    def _send_nibble(self, nibble, mode):
+        data = (nibble & 0xF0) | mode | self.backlight
+        self._write(data)
+        self._pulse_enable(data)
+
+    def _send(self, value, mode):
+        self._send_nibble(value & 0xF0, mode)
+        self._send_nibble((value << 4) & 0xF0, mode)
+
     def write_cmd(self, cmd):
-        """Write command byte to LCD"""
-        self.write_byte(cmd & 0xF0)
-        self.write_byte((cmd << 4) & 0xF0)
-    
-    def write_byte(self, data):
-        """Write byte with pulse to LCD"""
-        # Enable pin is bit 2
-        self.i2c.writeto(self.addr, bytes([data | 0x04]))
-        sleep(0.0005)
-        self.i2c.writeto(self.addr, bytes([data & 0xFB]))
-    
+        self._send(cmd, 0)
+        # Clear y Home necesitan mas tiempo.
+        if cmd in (0x01, 0x02):
+            sleep(0.002)
+
     def write_char(self, char):
-        """Write character to LCD"""
-        cmd = ord(char)
-        self.write_cmd(cmd & 0xF0)
-        self.write_cmd((cmd << 4) & 0xF0)
-    
+        self._send(ord(char), self.RS)
+
+    def init_display(self):
+        # Secuencia oficial HD44780 para entrar en modo 4 bits.
+        sleep(0.05)
+        self._write(self.backlight)
+        sleep(0.001)
+
+        self._send_nibble(0x30, 0)
+        sleep(0.005)
+        self._send_nibble(0x30, 0)
+        sleep(0.005)
+        self._send_nibble(0x30, 0)
+        sleep(0.001)
+        self._send_nibble(0x20, 0)  # cambia a 4 bits
+        sleep(0.001)
+
+        self.write_cmd(0x28)  # 4 bits, 2 lineas, 5x8
+        self.write_cmd(0x08)  # display off
+        self.write_cmd(0x01)  # clear
+        self.write_cmd(0x06)  # entrada: incrementa cursor
+        self.write_cmd(0x0C)  # display on, cursor off, blink off
+
+    def set_backlight(self, on):
+        self.backlight = self.BACKLIGHT if on else 0
+        try:
+            self._write(self.backlight)
+        except Exception:
+            pass
+
     def clear(self):
-        """Clear LCD display"""
         if not self.enabled:
             return
         try:
             self.write_cmd(0x01)
-            sleep(0.001)
         except Exception:
             pass
-    
+
     def set_cursor(self, row, col):
-        """Set cursor position (row 0-1, col 0-15)"""
         if not self.enabled:
             return
         try:
-            if row == 0:
-                addr = 0x80 + col
-            else:
-                addr = 0xC0 + col
+            addr = (0x80 if row == 0 else 0xC0) + col
             self.write_cmd(addr)
         except Exception:
             pass
-    
+
     def print(self, text, row=0, col=0):
-        """Print text to LCD at specified position"""
         if not self.enabled:
             return
         try:
             self.set_cursor(row, col)
-            for char in text[:16]:  # Max 16 chars per line
+            for char in text[:16]:
                 self.write_char(char)
         except Exception:
             pass
@@ -180,8 +230,31 @@ rgb_led = setup_rgb_led(RGB_LED_RED_PIN, RGB_LED_GREEN_PIN, RGB_LED_BLUE_PIN)
 i2c = None
 lcd = None
 try:
-    i2c = I2C(1, scl=Pin(I2C_SCL_PIN), sda=Pin(I2C_SDA_PIN), freq=100000)
-    lcd = LCD16x2I2C(i2c, I2C_LCD_ADDRESS)
+    # SoftI2C funciona en cualquier GPIO del S3 sin depender de buses HW concretos.
+    i2c = SoftI2C(scl=Pin(I2C_SCL_PIN), sda=Pin(I2C_SDA_PIN), freq=100000)
+    detected = []
+    try:
+        detected = i2c.scan()
+        print("I2C dispositius detectats:", [hex(a) for a in detected])
+    except Exception as scan_error:
+        print("I2C scan failed:", scan_error)
+
+    lcd_address = I2C_LCD_ADDRESS
+    if detected:
+        if lcd_address not in detected:
+            for candidate in (0x27, 0x3F, 0x20, 0x38):
+                if candidate in detected:
+                    lcd_address = candidate
+                    break
+        print("Usant adreca LCD:", hex(lcd_address))
+    else:
+        print("No s'ha detectat cap dispositiu I2C; revisa cablejat i alimentacio (LCD a 5V).")
+
+    lcd = LCD16x2I2C(i2c, lcd_address)
+    if lcd.enabled:
+        lcd.clear()
+        lcd.print("Hivernacle", row=0, col=0)
+        lcd.print("Iniciant...", row=1, col=0)
 except Exception as e:
     print("I2C LCD initialization failed:", e)
 
@@ -195,6 +268,8 @@ UI_POLL_MS = 5000
 camera_state = {
     "ready": False,
     "error": "",
+    "api": "",
+    "device": None,
 }
 
 light_control_state = {
@@ -379,6 +454,40 @@ def remember_camera_error(message):
         print("Camera no disponible:", message)
 
 
+def _build_camera_kwargs():
+    # Pines y formato JPEG para la OV2640 de la Freenove ESP32-S3 CAM.
+    kwargs = {
+        "data_pins": [
+            CAMERA_PIN_D0, CAMERA_PIN_D1, CAMERA_PIN_D2, CAMERA_PIN_D3,
+            CAMERA_PIN_D4, CAMERA_PIN_D5, CAMERA_PIN_D6, CAMERA_PIN_D7,
+        ],
+        "vsync_pin": CAMERA_PIN_VSYNC,
+        "href_pin": CAMERA_PIN_HREF,
+        "sda_pin": CAMERA_PIN_SIOD,
+        "scl_pin": CAMERA_PIN_SIOC,
+        "pclk_pin": CAMERA_PIN_PCLK,
+        "xclk_pin": CAMERA_PIN_XCLK,
+        "xclk_freq": CAMERA_XCLK_FREQ,
+        "powerdown_pin": CAMERA_PIN_PWDN,
+        "reset_pin": CAMERA_PIN_RESET,
+        "fb_count": 1,
+    }
+
+    pixel_format = getattr(camera, "PixelFormat", None)
+    if pixel_format is not None and hasattr(pixel_format, "JPEG"):
+        kwargs["pixel_format"] = pixel_format.JPEG
+
+    frame_size = getattr(camera, "FrameSize", None)
+    if frame_size is not None and hasattr(frame_size, "QVGA"):
+        kwargs["frame_size"] = frame_size.QVGA
+
+    grab_mode = getattr(camera, "GrabMode", None)
+    if grab_mode is not None and hasattr(grab_mode, "WHEN_EMPTY"):
+        kwargs["grab_mode"] = grab_mode.WHEN_EMPTY
+
+    return kwargs
+
+
 def init_camera():
     if not camera_supported():
         return False
@@ -387,11 +496,44 @@ def init_camera():
         return True
 
     try:
-        try:
-            # Algunos firmwares aceptan init() sin argumentos y otros exigen JPEG/PSRAM.
-            camera.init()
-        except TypeError:
-            camera.init(0, format=camera.JPEG, fb_location=camera.PSRAM)
+        if hasattr(camera, "Camera"):
+            # Driver micropython-camera-API (cnadler86) para ESP32-S3.
+            try:
+                device = camera.Camera(**_build_camera_kwargs())
+            except TypeError:
+                # Fallback minimo si la build no acepta todos los kwargs.
+                device = camera.Camera()
+
+            if hasattr(device, "init"):
+                try:
+                    device.init()
+                except Exception:
+                    pass
+
+            camera_state["api"] = "object"
+            camera_state["device"] = device
+        elif hasattr(camera, "init"):
+            # Driver clasico tipo lemariva (no soportado en S3, queda como fallback).
+            try:
+                camera.init()
+            except TypeError:
+                init_kwargs = {}
+                if hasattr(camera, "JPEG"):
+                    init_kwargs["format"] = camera.JPEG
+                if hasattr(camera, "PSRAM"):
+                    init_kwargs["fb_location"] = camera.PSRAM
+                try:
+                    camera.init(0, **init_kwargs)
+                except TypeError:
+                    camera.init(0)
+            camera_state["api"] = "module"
+            camera_state["device"] = None
+        elif hasattr(camera, "capture"):
+            camera_state["api"] = "capture_only"
+            camera_state["device"] = None
+        else:
+            raise AttributeError("Driver de camara no soportado: falta init/capture/Camera")
+
         camera_state["ready"] = True
         remember_camera_error("")
         return True
@@ -405,11 +547,21 @@ def close_camera():
         return
 
     try:
-        camera.deinit()
+        if camera_state["api"] == "object":
+            device = camera_state["device"]
+            if device is not None:
+                if hasattr(device, "deinit"):
+                    device.deinit()
+                elif hasattr(device, "close"):
+                    device.close()
+        elif hasattr(camera, "deinit"):
+            camera.deinit()
     except Exception:
         pass
 
     camera_state["ready"] = False
+    camera_state["api"] = ""
+    camera_state["device"] = None
 
 
 def capture_camera_image():
@@ -419,7 +571,16 @@ def capture_camera_image():
     gc.collect()
 
     try:
-        frame = camera.capture()
+        if camera_state["api"] == "object":
+            device = camera_state["device"]
+            if device is None or not hasattr(device, "capture"):
+                raise RuntimeError("La instancia de camara no soporta capture()")
+            frame = device.capture()
+        else:
+            if not hasattr(camera, "capture"):
+                raise RuntimeError("El modulo camera no soporta capture()")
+            frame = camera.capture()
+
         if not frame:
             return None
         remember_camera_error("")
@@ -465,8 +626,8 @@ def update_lcd_display(sensor_values):
             line2 = "Sensors --"
         
         lcd.clear()
-        lcd.print(line1.ljust(16), row=0, col=0)
-        lcd.print(line2.ljust(16), row=1, col=0)
+        lcd.print((line1 + " " * 16)[:16], row=0, col=0)
+        lcd.print((line2 + " " * 16)[:16], row=1, col=0)
     except Exception as e:
         print("LCD update error:", e)
 
